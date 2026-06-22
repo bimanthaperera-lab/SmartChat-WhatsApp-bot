@@ -1,0 +1,371 @@
+{
+  "name": "WhatsApp Multi-Tenant Bot",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whatsapp-webhook",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-node",
+      "name": "WhatsApp Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract data from Evolution API webhook payload\nconst body = $input.first().json.body || $input.first().json;\n\n// Evolution API v2 payload structure\nconst instance = body.instance || '';\nconst messageData = body.data || {};\nconst remoteJid = messageData.key?.remoteJid || '';\nconst phone = remoteJid.replace('@s.whatsapp.net', '').replace('@g.us', '');\nconst messageContent = messageData.message?.conversation \n  || messageData.message?.extendedTextMessage?.text \n  || '';\nconst fromMe = messageData.key?.fromMe || false;\n\n// Skip messages sent by bot itself\nif (fromMe || !messageContent) {\n  return [{ json: { skip: true } }];\n}\n\nreturn [{\n  json: {\n    instance: instance,\n    phone: phone,\n    message: messageContent,\n    remoteJid: remoteJid,\n    skip: false\n  }\n}];"
+      },
+      "id": "extract-message",
+      "name": "Extract Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.skip }}",
+              "value2": false
+            }
+          ]
+        }
+      },
+      "id": "check-skip",
+      "name": "Should Process?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, name FROM tenants WHERE whatsapp_instance = '{{ $json.instance }}' AND is_active = true LIMIT 1"
+      },
+      "id": "find-tenant",
+      "name": "Find Tenant",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [880, 240],
+      "credentials": {
+        "supabaseApi": {
+          "id": "YOUR_SUPABASE_CREDENTIAL_ID",
+          "name": "Supabase Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.length }}",
+              "operation": "larger",
+              "value2": 0
+            }
+          ]
+        }
+      },
+      "id": "tenant-found",
+      "name": "Tenant Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1100, 240]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT question, answer FROM knowledge_base WHERE tenant_id = '{{ $('Find Tenant').first().json.id }}' AND is_active = true"
+      },
+      "id": "search-kb",
+      "name": "Search Knowledge Base",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1320, 180],
+      "credentials": {
+        "supabaseApi": {
+          "id": "YOUR_SUPABASE_CREDENTIAL_ID",
+          "name": "Supabase Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build KB context for AI\nconst kbEntries = $input.all().map(item => item.json);\nconst tenantName = $('Find Tenant').first().json.name;\nconst userMessage = $('Extract Message').first().json.message;\nconst phone = $('Extract Message').first().json.phone;\n\nlet kbContext = '';\nif (kbEntries.length > 0 && kbEntries[0].question) {\n  kbContext = kbEntries.map(entry => \n    `Q: ${entry.question}\\nA: ${entry.answer}`\n  ).join('\\n\\n');\n} else {\n  kbContext = 'No FAQ entries found.';\n}\n\nreturn [{\n  json: {\n    tenantName: tenantName,\n    userMessage: userMessage,\n    phone: phone,\n    kbContext: kbContext,\n    prompt: `You are a helpful WhatsApp assistant for \"${tenantName}\". \nUse the following FAQ knowledge base to answer customer questions.\nIf the answer is not in the knowledge base, politely say you don't have that information and suggest contacting the business directly.\nKeep replies short, friendly, and use emojis sparingly.\nReply in the same language the customer used.\n\nKnowledge Base:\n${kbContext}\n\nCustomer Message: ${userMessage}\n\nYour Reply:`\n  }\n}];"
+      },
+      "id": "build-prompt",
+      "name": "Build AI Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 180]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "content": "={{ $json.prompt }}"
+            }
+          ]
+        },
+        "options": {
+          "maxTokens": 300,
+          "temperature": 0.7
+        }
+      },
+      "id": "ai-generate",
+      "name": "Generate AI Reply",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [1760, 180],
+      "credentials": {
+        "openAiApi": {
+          "id": "YOUR_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI Account"
+        }
+      },
+      "notes": "Replace with your preferred AI model. Can also use Gemini, Claude, etc."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract AI reply\nconst aiReply = $input.first().json.message?.content \n  || $input.first().json.choices?.[0]?.message?.content \n  || 'Sorry, I could not generate a reply.';\n\nconst phone = $('Extract Message').first().json.phone;\nconst remoteJid = $('Extract Message').first().json.remoteJid;\nconst instance = $('Extract Message').first().json.instance;\nconst tenantId = $('Find Tenant').first().json.id;\nconst userMessage = $('Extract Message').first().json.message;\n\nreturn [{\n  json: {\n    aiReply: aiReply.trim(),\n    phone: phone,\n    remoteJid: remoteJid,\n    instance: instance,\n    tenantId: tenantId,\n    userMessage: userMessage\n  }\n}];"
+      },
+      "id": "format-reply",
+      "name": "Format Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1980, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'YOUR_EVOLUTION_API_URL/message/sendText/' + $json.instance }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "YOUR_EVOLUTION_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "number",
+              "value": "={{ $json.remoteJid }}"
+            },
+            {
+              "name": "text",
+              "value": "={{ $json.aiReply }}"
+            }
+          ]
+        }
+      },
+      "id": "send-whatsapp",
+      "name": "Send WhatsApp Reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2200, 180]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO conversations (tenant_id, phone, user_message, bot_reply) VALUES ('{{ $('Format Reply').first().json.tenantId }}', '{{ $('Format Reply').first().json.phone }}', '{{ $('Format Reply').first().json.userMessage }}', '{{ $('Format Reply').first().json.aiReply }}')"
+      },
+      "id": "save-conversation",
+      "name": "Save Conversation",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [2420, 180],
+      "credentials": {
+        "supabaseApi": {
+          "id": "YOUR_SUPABASE_CREDENTIAL_ID",
+          "name": "Supabase Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"status\": \"ok\" }"
+      },
+      "id": "respond-ok",
+      "name": "Respond OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2640, 180]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"status\": \"skipped\" }"
+      },
+      "id": "respond-skip",
+      "name": "Respond Skip",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [880, 420]
+    }
+  ],
+  "connections": {
+    "WhatsApp Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Message": {
+      "main": [
+        [
+          {
+            "node": "Should Process?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Process?": {
+      "main": [
+        [
+          {
+            "node": "Find Tenant",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Skip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Tenant": {
+      "main": [
+        [
+          {
+            "node": "Tenant Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tenant Found?": {
+      "main": [
+        [
+          {
+            "node": "Search Knowledge Base",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Skip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Knowledge Base": {
+      "main": [
+        [
+          {
+            "node": "Build AI Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build AI Prompt": {
+      "main": [
+        [
+          {
+            "node": "Generate AI Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate AI Reply": {
+      "main": [
+        [
+          {
+            "node": "Format Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Reply": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send WhatsApp Reply": {
+      "main": [
+        [
+          {
+            "node": "Save Conversation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Conversation": {
+      "main": [
+        [
+          {
+            "node": "Respond OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "WhatsApp Bot",
+      "id": "1"
+    },
+    {
+      "name": "Multi-Tenant",
+      "id": "2"
+    }
+  ]
+}
